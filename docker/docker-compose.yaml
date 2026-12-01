@@ -30,7 +30,7 @@ services:
       - "traefik.udp.routers.fsm.service=fsm"
       - "traefik.udp.services.fsm.loadbalancer.server.port=34197"
   traefik:
-    image: "traefik:v3.7"
+    image: "traefik:v3.8"
     container_name: "traefik"
     restart: "always"
     command:
