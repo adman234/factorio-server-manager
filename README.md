@@ -1,49 +1,19 @@
-# Factorio Server Manager (adman234's fork)
+[![.github/workflows/test-workflow.yml](https://github.com/OpenFactorioServerManager/factorio-server-manager/workflows/.github/workflows/test-workflow.yml/badge.svg)](https://github.com/OpenFactorioServerManager/factorio-server-manager/actions)
+[![Discord](https://img.shields.io/discord/779512040934342687?label=Discord)](https://discord.gg/SB647WmSbU)
 
-A web UI for running a Factorio multiplayer server: start and stop it, and manage
-saves, mods, modpacks, logs and settings.
+# Factorio Server Manager
 
-This is a fork of [OpenFactorioServerManager/factorio-server-manager](https://github.com/OpenFactorioServerManager/factorio-server-manager),
-created by Mitch Roote and maintained by knoxfighter and Jannaahs (see [Authors](#authors)).
-Upstream has had no commits since July 2024 and no release for several years, so
-this fork collects fixes that were left unmerged there and publishes its own image.
-If upstream becomes active again these changes can be offered back.
+### A tool for managing Factorio servers.
+This tool runs on a Factorio server and allows management of the Factorio server, saves, mods and many other features.
 
-The changes were written with Claude and have had limited testing. Review them
-before relying on them.
-
-## What is different from upstream
-
-- **`FSM_AUTOSTART` works in Docker.** The entrypoint now passes `--autostart` to the
-  binary instead of relying on an environment fallback that did not take effect.
-  ([#301](https://github.com/OpenFactorioServerManager/factorio-server-manager/issues/301), [#409](https://github.com/OpenFactorioServerManager/factorio-server-manager/issues/409))
-- **`autostart` can be set in `conf.json`.** The field was tagged `json:"-"`, so it was
-  never read from the file. Same fix as unmerged [PR #332](https://github.com/OpenFactorioServerManager/factorio-server-manager/pull/332).
-- **The Server Settings form submits again.** Cherry-picked from unmerged
-  [PR #417](https://github.com/OpenFactorioServerManager/factorio-server-manager/pull/417).
-- **Security updates** for `golang.org/x/crypto` (0.14.0 to 0.17.0) and `follow-redirects`
-  (1.15.1 to 1.15.6), from Dependabot PRs [#379](https://github.com/OpenFactorioServerManager/factorio-server-manager/pull/379)
-  and [#384](https://github.com/OpenFactorioServerManager/factorio-server-manager/pull/384).
-- **A favicon** (an original gear icon, not the Factorio logo).
-- **Images on GHCR** built by GitHub Actions, instead of upstream's Docker Hub account.
-
-## Running it
-
-```bash
-docker run -d --name FactorioServer \
-  -e FSM_AUTOSTART=true \
-  -p 9999:80/tcp \
-  -p 34197:34197/udp \
-  -v /path/to/appdata/fsm_saves:/opt/factorio/saves \
-  -v /path/to/appdata/fsm_mods:/opt/factorio/mods \
-  -v /path/to/appdata/fsm_config:/opt/factorio/config \
-  -v /path/to/appdata/fsm_data:/opt/fsm-data \
-  ghcr.io/adman234/fsm:latest
-```
-
-Volume paths match the original image's layout (`/opt/factorio/...` plus `/opt/fsm-data`), so pointing these at an existing FSM data directory should pick up saves/mods/config as-is.
-
-## Screenshots
+## Features
+* Allows control of the Factorio Server, starting and stopping the Factorio binary.
+* Allows the management of save files, upload, download and delete saves.
+* Manage installed mods, upload new ones and more
+* Manage modpacks, so it is easier to play with different configurations
+* Allow viewing of the server logs and current configuration.
+* Authentication for protecting against unauthorized users
+* Available as a Docker container
 
 #### Manage Factorio Server
 ![Factorio Server Manager Screenshot](screenshots/Screenshot_Controls.png)
@@ -54,13 +24,44 @@ Volume paths match the original image's layout (`/opt/factorio/...` plus `/opt/f
 #### Manage mods
 ![Factorio Server Manager Screenshot](screenshots/Screenshot_Mods.png)
 
+## Quick start
+
+```
+# Docker (map the volumes!)
+docker run -d --name ofsm -p 80:80 -p 34197:34197/udp \
+  -v fsm-data:/opt/fsm-data -v factorio-saves:/opt/factorio/saves \
+  -v factorio-mods:/opt/factorio/mods -v factorio-config:/opt/factorio/config \
+  ofsm/ofsm:latest
+
+# Linux / Windows: unpack a release, then
+./factorio-server-manager --dir /path/to/factorio --port 8080
+```
+
+The first start generates an `admin` password and prints it in the log.
+
 ## Documentation
 
-Upstream's wiki still applies: [Installation and Usage](https://github.com/OpenFactorioServerManager/factorio-server-manager/wiki/Installation-and-Usage), [Development](https://github.com/OpenFactorioServerManager/factorio-server-manager/wiki/Development).
+Everything lives in [docs/](docs/README.md) and can be improved with pull requests:
+
+* [Installation](docs/installation.md) (Linux, Windows, Docker)
+* [Configuration reference](docs/configuration.md): `conf.json`, `FSM_*` environment variables and flags. Precedence: defaults < `conf.json` < environment < flags
+* [Authentication and HTTPS](docs/authentication.md), [Mods](docs/mods.md), [Saves](docs/saves.md), [Server control](docs/server-control.md)
+* [Docker](docs/docker.md), [Building from source](docs/building.md), [Translations](docs/translations.md)
+* [FAQ](docs/faq.md): lost password, systemd, proxies, common errors
+
+## Translations
+The web UI is translated with i18next (English, Russian). See [docs/translations.md](docs/translations.md) to add a language.
+
+## Contributing
+1. Fork it!
+2. Checkout the develop branch, only use that as a base: `git checkout develop`
+2. Create your feature branch: `git checkout -b my-new-feature`
+3. Commit your changes: `git commit -am 'Add some feature'`
+4. Add your changes in a human readable way into CHANGELOG.md (see also [building](docs/building.md))
+4. Push to the branch: `git push origin my-new-feature`
+5. Submit a pull request, with `develop` as base :D
 
 ## Authors
-
-Original project authors:
 
 * **Mitch Roote** - [roote.ca](https://roote.ca)
 * **[knoxfighter](https://github.com/knoxfighter)**
@@ -68,7 +69,7 @@ Original project authors:
 
 ## Special Thanks
 - **[All Contributions](https://github.com/OpenFactorioServerManager/factorio-server-manager/graphs/contributors)**
-- **mickael9** for reverse engineering the factorio-save-file: https://forums.factorio.com/viewtopic.php?f=5&t=8568#
+- **mickael9** for reverseengineering the factorio-save-file: https://forums.factorio.com/viewtopic.php?f=5&t=8568#
 
 ## License
 

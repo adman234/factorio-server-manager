@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/OpenFactorioServerManager/factorio-server-manager/api"
@@ -15,9 +14,10 @@ import (
 	"github.com/OpenFactorioServerManager/factorio-server-manager/factorio"
 )
 
-// factorioStopTimeout is how long FSM waits for Factorio to save and exit on
-// shutdown before killing it. Keep it below the container stop grace period.
-const factorioStopTimeout = 45 * time.Second
+// shutdownTimeout is how long the manager waits on SIGTERM for Factorio to save
+// and exit. Docker waits 10 seconds by default before it kills the container:
+// give it more time with stop_grace_period (docker compose) or --stop-timeout.
+const shutdownTimeout = 50 * time.Second
 
 func main() {
 	// get the all configs based on the flags
@@ -29,7 +29,10 @@ func main() {
 	// Initialize Factorio Server struct
 	err := factorio.NewFactorioServer()
 	if err != nil {
-		log.Fatalf("Error occurred during Server initialization: %v", err)
+		// keep the web UI up, so the problem is visible and fixable (e.g. a wrong
+		// factorio dir or binary) instead of the process vanishing
+		log.Printf("ERROR: could not initialize the Factorio server: %v", err)
+		log.Printf("ERROR: check the factorio dir (%s) and binary (%s); starting the web UI without a usable Factorio server", config.FactorioDir, config.FactorioBinary)
 	}
 
 	// Initialize authentication system
@@ -38,47 +41,40 @@ func main() {
 	// Initialize HTTP router -- also initializes websocket
 	router := api.NewRouter()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	httpServer := &http.Server{
-		Addr:              config.ServerIP + ":" + config.ServerPort,
-		Handler:           router,
-		ReadHeaderTimeout: 30 * time.Second,
-	}
-
+	addr := config.ServerIP + ":" + config.ServerPort
+	srv := &http.Server{Addr: addr, Handler: router}
 	serveErr := make(chan error, 1)
 	go func() {
-		log.Printf("Starting server on: %s", httpServer.Addr)
-		serveErr <- httpServer.ListenAndServe()
+		if config.TLSEnabled() {
+			log.Printf("Starting HTTPS server on: %s", addr)
+			serveErr <- srv.ListenAndServeTLS(config.TLSCert, config.TLSKey)
+			return
+		}
+		log.Printf("Starting server on: %s", addr)
+		serveErr <- srv.ListenAndServe()
 	}()
 
-	exitCode := 0
+	stop := make(chan os.Signal, 1)
+	if sigs := shutdownSignals(); len(sigs) > 0 {
+		signal.Notify(stop, sigs...)
+	}
+
 	select {
 	case err := <-serveErr:
-		if !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("HTTP server failed: %s", err)
-			exitCode = 1
-		}
-	case <-ctx.Done():
-		log.Printf("Received shutdown signal")
-	}
-	stop()
-
-	// Save and stop Factorio first, so a `docker stop` never loses progress.
-	if err := factorio.GetFactorioServer().StopAndWait(factorioStopTimeout); err != nil {
-		log.Printf("Error stopping Factorio server: %s", err)
+		log.Fatal(err)
+	case sig := <-stop:
+		log.Printf("Received %s, shutting down", sig)
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// stop Factorio first, so it saves the map before the process (or container) ends
+	saved := factorio.GetFactorioServer().Shutdown(shutdownTimeout)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		log.Printf("Error shutting down HTTP server: %s", err)
+	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("Error shutting down the web server: %s", err)
 	}
-	log.Printf("Factorio Server Manager stopped")
-	if exitCode != 0 {
-		stop()
-		cancel()
-		os.Exit(exitCode)
+	if !saved {
+		os.Exit(1)
 	}
 }

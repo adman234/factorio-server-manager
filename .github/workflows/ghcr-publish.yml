@@ -1,3 +1,10 @@
+# Fork-only workflow: builds the manager from this repo's source and publishes
+# ghcr.io/<owner>/fsm. Upstream's own image (ofsm/ofsm on Docker Hub) comes from
+# test-workflow.yml, whose push job only runs in the upstream repository.
+#
+# The image is built the way upstream builds ofsm/ofsm:develop: `make build`, then
+# docker/Dockerfile-local with the zip. (docker/Dockerfile downloads a released
+# binary instead, so it would not contain this fork's changes.)
 name: Build and publish to GHCR
 
 on:
@@ -14,34 +21,54 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+
+      - name: Build the manager from source
+        run: |
+          make build
+          cp build/factorio-server-manager-linux.zip docker/factorio-server-manager-linux.zip
 
       - uses: docker/setup-buildx-action@v4
 
-      # Build into the local Docker daemon first and start it, so a broken
+      # Build into the local Docker daemon first and test it, so a broken
       # image is never published as :latest.
       - name: Build image for testing
         uses: docker/build-push-action@v7
         with:
-          context: .
-          file: ./docker/Dockerfile
+          context: ./docker/
+          file: ./docker/Dockerfile-local
           load: true
           tags: fsm:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test (web UI answers, health check passes, docker stop exits cleanly)
+      - name: Upstream's container smoke test (persistence, TZ, PUID/PGID, volume warning)
+        run: bash docker/tests/smoke.sh fsm:test
+
+      - name: Healthy, and docker stop saves and exits cleanly
         run: |
           docker run -d --name fsm -p 8080:80 fsm:test
           # The entrypoint downloads the Factorio headless server first, so allow a few minutes
@@ -78,12 +105,13 @@ jobs:
         if: github.event_name != 'pull_request'
         id: tags
         env:
+          EVENT: ${{ github.event_name }}
+          OWNER: ${{ github.repository_owner }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          IMAGE=ghcr.io/${{ github.repository_owner }}/fsm
-          IMAGE=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
+          IMAGE=$(echo "ghcr.io/$OWNER/fsm" | tr '[:upper:]' '[:lower:]')
           TAGS="$IMAGE:latest,$IMAGE:sha-${GITHUB_SHA::7}"
-          if [ "${{ github.event_name }}" = "release" ]; then
+          if [ "$EVENT" = "release" ]; then
             TAGS="$TAGS,$IMAGE:$RELEASE_TAG"
           fi
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
@@ -92,8 +120,8 @@ jobs:
       - if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v7
         with:
-          context: .
-          file: ./docker/Dockerfile
+          context: ./docker/
+          file: ./docker/Dockerfile-local
           push: true
           tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha

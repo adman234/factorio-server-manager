@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/ioutil"
 	"log"
 	"os"
 	"os/exec"
@@ -18,27 +19,7 @@ import (
 
 	"github.com/OpenFactorioServerManager/factorio-server-manager/api/websocket"
 	"github.com/OpenFactorioServerManager/factorio-server-manager/bootstrap"
-	"github.com/OpenFactorioServerManager/rcon"
 )
-
-var (
-	// ErrAlreadyRunning is returned by Start when a Factorio process is running or starting.
-	ErrAlreadyRunning = errors.New("factorio server is already running")
-	// ErrNotRunning is returned by Stop and Kill when no Factorio process is running.
-	ErrNotRunning = errors.New("factorio server is not running")
-)
-
-// stateMu guards the process state of the server (Running, Savefile, BindIP, Port,
-// Cmd, starting, exited). It is package level so that Server stays copyable.
-var stateMu sync.Mutex
-
-// rconMu guards Server.Rcon. The rcon client is not safe for concurrent use.
-var rconMu sync.Mutex
-
-// logMu serializes console output handling (log file and websocket), which is
-// fed by the stdout and stderr readers.
-var logMu sync.Mutex
-var consoleLog *os.File
 
 type Server struct {
 	Cmd            *exec.Cmd              `json:"-"`
@@ -49,101 +30,120 @@ type Server struct {
 	Running        bool                   `json:"running"`
 	Version        Version                `json:"fac_version"`
 	BaseModVersion string                 `json:"base_mod_version"`
+	StdOut         io.ReadCloser          `json:"-"`
+	StdErr         io.ReadCloser          `json:"-"`
+	StdIn          io.WriteCloser         `json:"-"`
 	Settings       map[string]interface{} `json:"-"`
-	Rcon           *rcon.RemoteConsole    `json:"-"`
+	Rcon           rconConn               `json:"-"`
+	stopRequested  bool
+	sessionGen     int
+	restartCancel  chan struct{}
+	startClaim     int
+	LogChan        chan []string `json:"-"`
 
-	starting bool
-	exited   chan struct{}
-}
-
-// StartOptions are the per-start settings sent by the web UI.
-type StartOptions struct {
-	Savefile string `json:"savefile"`
-	BindIP   string `json:"bindip"`
-	Port     int    `json:"port"`
+	PortLock       bool   `json:"port_lock"`       // the game port is fixed by the configuration
+	AutoRestart    bool   `json:"auto_restart"`    // restart after a crash is enabled
+	RestartState   string `json:"restart_state"`   // "", "waiting" or "gave_up"
+	RestartAttempt int    `json:"restart_attempt"` // number of the restart that is scheduled / was the last one
+	RestartMax     int    `json:"restart_max"`     // restarts in a row before giving up
+	RestartIn      int    `json:"restart_in"`      // seconds until the scheduled restart
 }
 
 var instantiated Server
+var once sync.Once
 
-func broadcastStatus(status []byte) {
-	websocket.WebsocketHub.GetRoom("server_status").Send(string(status))
-}
-
-// SetRunning updates the running state and notifies websocket clients when it changed.
 func (server *Server) SetRunning(newState bool) {
-	stateMu.Lock()
+	supMu.Lock()
 	changed := server.Running != newState
 	server.Running = newState
-	var status []byte
-	if changed {
-		status, _ = json.Marshal(server)
+	if newState {
+		server.startClaim = 0 // the start that claimed the server is done
 	}
-	stateMu.Unlock()
+	supMu.Unlock()
+	if changed {
+		log.Println("new state, will also send to correct room")
+		server.broadcastStatus()
+	}
+}
 
-	if changed {
-		broadcastStatus(status)
-	}
+// broadcastStatus sends the server status to everybody watching it.
+func (server *Server) broadcastStatus() {
+	wsRoom := websocket.WebsocketHub.GetRoom("server_status")
+	supMu.Lock()
+	response, _ := json.Marshal(server)
+	supMu.Unlock()
+	wsRoom.Send(string(response))
 }
 
 func (server *Server) GetRunning() bool {
-	stateMu.Lock()
-	defer stateMu.Unlock()
+	supMu.Lock()
+	defer supMu.Unlock()
 	return server.Running
 }
 
-// Status returns a JSON-safe snapshot of the server state.
-func (server *Server) Status() Server {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	return Server{
-		Savefile:       server.Savefile,
-		Latency:        server.Latency,
-		BindIP:         server.BindIP,
-		Port:           server.Port,
-		Running:        server.Running,
-		Version:        server.Version,
-		BaseModVersion: server.BaseModVersion,
-	}
-}
-
-// Exited returns a channel that is closed when the current Factorio process exits.
-// It returns nil when no process is running.
-func (server *Server) Exited() <-chan struct{} {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	if !server.Running {
-		return nil
-	}
-	return server.exited
-}
-
 func (server *Server) autostart() {
-	stateMu.Lock()
-	opts := StartOptions{Savefile: "Load Latest", BindIP: server.BindIP, Port: server.Port}
-	stateMu.Unlock()
-
-	if opts.BindIP == "" {
-		opts.BindIP = "0.0.0.0"
+	var err error
+	if server.BindIP == "" {
+		server.BindIP = "0.0.0.0"
 	}
-	if opts.Port == 0 {
-		opts.Port = 34197
+	if server.Port == 0 {
+		server.Port = bootstrap.DefaultGamePort
 	}
+	server.Savefile = "Load Latest"
 
-	if err := server.Start(opts); err != nil {
+	claim, ok := server.ClaimStart()
+	if !ok {
+		log.Printf("Autostart skipped: the Factorio server is already running or starting")
+		return
+	}
+	err = server.Run()
+	server.ReleaseStart(claim)
+
+	if err != nil {
 		log.Printf("Error starting Factorio server: %+v", err)
+		return
 	}
+
+}
+
+// applyConfig takes the defaults shown in the UI from the configuration: the
+// last used (or configured) bind address and port prefill the Controls form.
+func (server *Server) applyConfig(config bootstrap.Config) {
+	server.BindIP = config.FactorioIP
+	server.Port = config.FactorioPort
+	server.PortLock = bool(config.FactorioPortLock)
+	server.AutoRestart = bool(config.AutoRestart)
+	server.RestartMax = config.AutoRestartMaxAttempts
 }
 
 func SetFactorioServer(server Server) {
-	stateMu.Lock()
-	defer stateMu.Unlock()
+	supMu.Lock()
+	defer supMu.Unlock()
 	instantiated = server
 }
 
+var initErr error
+
+// InitError returns why NewFactorioServer failed, nil if the server was set up.
+func InitError() error {
+	return initErr
+}
+
+// NewFactorioServer sets up the global server. On failure a usable, but not
+// startable, placeholder server is registered so the web UI can still be served
+// and handlers do not dereference nil settings; InitError() tells why.
 func NewFactorioServer() (err error) {
 	server := Server{}
 	server.Settings = make(map[string]interface{})
+	defer func() {
+		initErr = err
+		if err != nil {
+			SetFactorioServer(Server{Settings: make(map[string]interface{})})
+		}
+	}()
 	config := bootstrap.GetConfig()
+
+	server.applyConfig(config)
 	if err = os.MkdirAll(config.FactorioConfigDir, 0755); err != nil {
 		log.Printf("failed to create config directory: %v", err)
 		return
@@ -207,7 +207,7 @@ func NewFactorioServer() (err error) {
 
 	log.Printf("Loaded Factorio settings from %s\n", settingsPath)
 
-	var out []byte
+	out := []byte{}
 	//Load factorio version
 	if config.GlibcCustom == "true" {
 		out, err = exec.Command(config.GlibcLocation, "--library-path", config.GlibcLibLoc, config.FactorioBinary, "--version").Output()
@@ -220,11 +220,11 @@ func NewFactorioServer() (err error) {
 		return
 	}
 
-	reg := regexp.MustCompile(`Version.*?((\d+\.)?(\d+\.)?(\*|\d+)+)`)
+	reg := regexp.MustCompile("Version.*?((\\d+\\.)?(\\d+\\.)?(\\*|\\d+)+)")
 	found := reg.FindStringSubmatch(string(out))
 	if len(found) < 2 {
-		err = fmt.Errorf("could not find a version in the output of %s --version: %q", config.FactorioBinary, out)
-		log.Println(err)
+		err = fmt.Errorf("unexpected output of %s --version: %q", config.FactorioBinary, strings.TrimSpace(string(out)))
+		log.Printf("could not determine factorio version: %v", err)
 		return
 	}
 	err = server.Version.UnmarshalText([]byte(found[1]))
@@ -235,7 +235,7 @@ func NewFactorioServer() (err error) {
 
 	//Load baseMod version
 	baseModInfoFile := filepath.Join(config.FactorioBaseModDir, "info.json")
-	bmifBa, err := os.ReadFile(baseModInfoFile)
+	bmifBa, err := ioutil.ReadFile(baseModInfoFile)
 	if err != nil {
 		log.Printf("couldn't open baseMods info.json: %s", err)
 		return
@@ -253,11 +253,11 @@ func NewFactorioServer() (err error) {
 	if (server.Version.Greater(Version{0, 17, 0})) {
 		if _, err = os.Stat(config.FactorioAdminFile); os.IsNotExist(err) {
 			//save empty admins-file
-			err = os.WriteFile(config.FactorioAdminFile, []byte("[]"), 0664)
+			err = ioutil.WriteFile(config.FactorioAdminFile, []byte("[]"), 0664)
 			server.Settings["admins"] = make([]string, 0)
 		} else {
 			var data []byte
-			data, err = os.ReadFile(config.FactorioAdminFile)
+			data, err = ioutil.ReadFile(config.FactorioAdminFile)
 			if err != nil {
 				log.Printf("Error loading FactorioAdminFile: %s", err)
 				return
@@ -277,8 +277,8 @@ func NewFactorioServer() (err error) {
 	SetFactorioServer(server)
 
 	// autostart factorio is configured to do so
-	if config.Autostart == "true" {
-		go GetFactorioServer().autostart()
+	if bool(config.Autostart) {
+		go instantiated.autostart()
 	}
 
 	return
@@ -288,50 +288,18 @@ func GetFactorioServer() (f *Server) {
 	return &instantiated
 }
 
-// Start launches the Factorio process and returns once it has been started.
-// It returns ErrAlreadyRunning if a process is already running or starting.
-func (server *Server) Start(opts StartOptions) (err error) {
-	if opts.Savefile == "" {
-		return errors.New("no save file provided")
+// GamePort is the port the game server really uses: the configured one if it
+// is locked, otherwise the requested one.
+func GamePort(config bootstrap.Config, requested int) int {
+	if bool(config.FactorioPortLock) && config.FactorioPort != 0 {
+		return config.FactorioPort
 	}
+	return requested
+}
 
-	stateMu.Lock()
-	if server.Running || server.starting {
-		stateMu.Unlock()
-		return ErrAlreadyRunning
-	}
-	server.starting = true
-	server.Savefile = opts.Savefile
-	server.BindIP = opts.BindIP
-	server.Port = opts.Port
-	version := server.Version
-	stateMu.Unlock()
-
-	defer func() {
-		if err != nil {
-			stateMu.Lock()
-			server.starting = false
-			stateMu.Unlock()
-		}
-	}()
-
-	config := bootstrap.GetConfig()
-	data, err := json.MarshalIndent(server.Settings, "", "  ")
-	if err != nil {
-		log.Println("Failed to marshal FactorioServerSettings: ", err)
-	} else if err = os.WriteFile(config.SettingsFile, data, 0644); err != nil {
-		log.Println("Failed to write FactorioServerSettings: ", err)
-	}
-
-	saves, err := ListSaves()
-	if err != nil {
-		log.Println("Failed to get saves list: ", err)
-	}
-
-	if len(saves) == 0 {
-		return errors.New("no savefile exists on the server")
-	}
-
+// buildArgs assembles the command line of the game server.
+// loadLatest forces loading the newest save (used for automatic restarts).
+func (server *Server) buildArgs(config bootstrap.Config, loadLatest bool) ([]string, error) {
 	args := []string{}
 
 	//The factorio server refenences its executable-path, since we execute the ld.so file and pass the factorio binary as a parameter
@@ -342,19 +310,34 @@ func (server *Server) Start(opts StartOptions) (err error) {
 	}
 
 	args = append(args,
-		"--bind", opts.BindIP,
-		"--port", strconv.Itoa(opts.Port),
+		"--bind", server.BindIP,
+		"--port", strconv.Itoa(GamePort(config, server.Port)),
 		"--server-settings", config.SettingsFile,
-		"--rcon-port", strconv.Itoa(config.FactorioRconPort))
+		"--rcon-port", strconv.Itoa(config.FactorioRconPort),
+		"--rcon-password", config.FactorioRconPass)
 
-	if (version.Greater(Version{0, 17, 0})) {
+	if config.FactorioModsDir != "" {
+		// the mods the manager shows and edits must be the ones the game loads
+		modsDir := config.FactorioModsDir
+		if abs, err := filepath.Abs(modsDir); err == nil {
+			modsDir = abs
+		}
+		args = append(args, "--mod-directory", modsDir)
+	}
+
+	if (server.Version.Greater(Version{0, 17, 0})) {
 		args = append(args, "--server-adminlist", config.FactorioAdminFile)
 	}
 
-	if strings.HasPrefix(opts.Savefile, "Load Latest") {
+	if loadLatest || strings.HasPrefix(server.Savefile, "Load Latest") {
 		args = append(args, "--start-server-load-latest")
 	} else {
-		args = append(args, "--start-server", filepath.Join(config.FactorioSavesDir, opts.Savefile))
+		savePath, err := SavePath(server.Savefile)
+		if err != nil {
+			log.Printf("rejected save file name %q: %s", server.Savefile, err)
+			return nil, err
+		}
+		args = append(args, "--start-server", savePath)
 	}
 
 	// Write chat log to a different file if requested (if not it will be mixed-in with the default logfile)
@@ -362,174 +345,152 @@ func (server *Server) Start(opts StartOptions) (err error) {
 		args = append(args, "--console-log", config.ChatLogFile)
 	}
 
-	// The rcon password is appended after logging, so it never ends up in the log.
-	executable := config.FactorioBinary
-	if config.GlibcCustom == "true" {
-		executable = config.GlibcLocation
-	}
-	log.Println("Starting server with command: ", executable, args)
-	cmd := exec.Command(executable, append(args, "--rcon-password", config.FactorioRconPass)...)
+	return args, nil
+}
 
-	// Keep stdin open (but unused) like before, so Factorio doesn't see EOF on its console.
-	stdin, err := cmd.StdinPipe()
+// Run starts the game server and blocks until it is gone. With auto restart
+// enabled a crashed server is started again (see supervise).
+func (server *Server) Run() error {
+	config := bootstrap.GetConfig()
+	gen := server.beginSession()
+
+	if !bool(config.AutoRestart) {
+		return server.runOnce(false).Err
+	}
+
+	policy := defaultRestartPolicy
+	if config.AutoRestartMaxAttempts > 0 {
+		policy.MaxAttempts = config.AutoRestartMaxAttempts
+	}
+	return supervise(policy, superviseHooks{
+		run: func(restart bool) runOutcome {
+			if restart {
+				// a Stop or Start by the user between the timer and now wins
+				if server.sessionEnded(gen) {
+					return runOutcome{UserStopped: true}
+				}
+				supMu.Lock()
+				attempt := server.RestartAttempt
+				supMu.Unlock()
+				server.setRestartState(RestartNone, attempt, policy.MaxAttempts, 0)
+			}
+			return server.runOnce(restart)
+		},
+		wait: server.waitForRestart,
+		state: func(state string, attempt int, delay time.Duration) {
+			server.setRestartState(state, attempt, policy.MaxAttempts, delay)
+		},
+	})
+}
+
+// runOnce starts the process once and waits for it.
+func (server *Server) runOnce(restart bool) runOutcome {
+	var err error
+	fail := func(err error) runOutcome { return runOutcome{Err: err, NotStarted: true} }
+	if initErr != nil {
+		return fail(fmt.Errorf("factorio server is not usable, initialization failed: %w", initErr))
+	}
+	config := bootstrap.GetConfig()
+
+	data, err := json.MarshalIndent(server.Settings, "", "  ")
+	if err != nil {
+		log.Println("Failed to marshal FactorioServerSettings: ", err)
+	} else {
+		ioutil.WriteFile(config.SettingsFile, data, 0644)
+	}
+
+	saves, err := ListSaves()
+	if err != nil {
+		log.Println("Failed to get saves list: ", err)
+	}
+
+	if len(saves) == 0 {
+		return fail(errors.New("No savefile exists on the server"))
+	}
+
+	if config.FactorioModsDir != "" {
+		if err := os.MkdirAll(config.FactorioModsDir, 0755); err != nil {
+			log.Printf("Cannot create mods directory %s: %s", config.FactorioModsDir, err)
+		}
+	}
+
+	args, err := server.buildArgs(config, restart)
+	if err != nil {
+		return fail(err)
+	}
+
+	if config.GlibcCustom == "true" {
+		log.Println("Starting server with command: ", config.GlibcLocation, args)
+		server.Cmd = exec.Command(config.GlibcLocation, args...)
+	} else {
+		log.Println("Starting server with command: ", config.FactorioBinary, args)
+		server.Cmd = exec.Command(config.FactorioBinary, args...)
+	}
+	setProcessGroup(server.Cmd)
+
+	server.StdOut, err = server.Cmd.StdoutPipe()
+	if err != nil {
+		log.Printf("Error opening stdout pipe: %s", err)
+		return fail(err)
+	}
+
+	server.StdIn, err = server.Cmd.StdinPipe()
 	if err != nil {
 		log.Printf("Error opening stdin pipe: %s", err)
-		return err
+		return fail(err)
 	}
 
-	// Use io.Pipe instead of StdoutPipe: Wait() then waits until all output has
-	// been consumed, so the last lines (e.g. the final save) are never lost.
-	outR, outW := io.Pipe()
-	errR, errW := io.Pipe()
-	cmd.Stdout = outW
-	cmd.Stderr = errW
+	server.StdErr, err = server.Cmd.StderrPipe()
+	if err != nil {
+		log.Printf("Error opening stderr pipe: %s", err)
+		return fail(err)
+	}
 
-	openConsoleLog(config.ConsoleLogFile)
+	resetForcedExit()
+	go server.parseRunningCommand(server.StdOut)
+	go server.parseRunningCommand(server.StdErr)
 
-	err = cmd.Start()
+	err = server.Cmd.Start()
 	if err != nil {
 		log.Printf("Factorio process failed to start: %s", err)
-		outW.Close()
-		errW.Close()
-		closeConsoleLog()
-		return err
+		return fail(err)
+	}
+	started := time.Now()
+	server.SetRunning(true)
+
+	if !restart {
+		// remember what the server was started with, for the next start
+		if err := bootstrap.SaveGameBind(server.BindIP, GamePort(config, server.Port)); err != nil {
+			log.Printf("Could not remember bind address and port: %s", err)
+		}
 	}
 
-	var readers sync.WaitGroup
-	readers.Add(2)
-	go func() { defer readers.Done(); server.parseRunningCommand(outR) }()
-	go func() { defer readers.Done(); server.parseRunningCommand(errR) }()
-
-	exited := make(chan struct{})
-	stateMu.Lock()
-	server.Cmd = cmd
-	server.exited = exited
-	server.starting = false
-	server.Running = true
-	status, _ := json.Marshal(server)
-	stateMu.Unlock()
-	broadcastStatus(status)
-
-	go server.wait(cmd, stdin, outW, errW, &readers, exited)
-
-	return nil
-}
-
-// wait reaps the Factorio process and resets the server state once it has exited.
-func (server *Server) wait(cmd *exec.Cmd, stdin io.Closer, outW, errW *io.PipeWriter, readers *sync.WaitGroup, exited chan struct{}) {
-	err := cmd.Wait()
-	stdin.Close()
-	outW.Close()
-	errW.Close()
-	readers.Wait()
-	closeConsoleLog()
-
+	err = server.Cmd.Wait()
+	log.Printf("Factorio process is closed")
+	server.closeRcon()
+	server.SetRunning(false)
+	out := runOutcome{Err: err, Uptime: time.Since(started), UserStopped: server.stopWasRequested()}
 	if err != nil {
 		log.Printf("Factorio process exited with error: %s", err)
-	} else {
-		log.Printf("Factorio process is closed")
 	}
 
-	rconMu.Lock()
-	rc := server.Rcon
-	server.Rcon = nil
-	rconMu.Unlock()
-	if rc != nil {
-		if err := rc.Close(); err != nil {
-			log.Printf("Error closing rcon connection: %s", err)
-		}
-	}
-
-	stateMu.Lock()
-	server.Running = false
-	server.Cmd = nil
-	close(exited)
-	status, _ := json.Marshal(server)
-	stateMu.Unlock()
-	broadcastStatus(status)
+	return out
 }
 
-func (server *Server) runningCmd() (*exec.Cmd, <-chan struct{}) {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	if !server.Running || server.Cmd == nil || server.Cmd.Process == nil {
-		return nil, nil
-	}
-	return server.Cmd, server.exited
-}
-
-// Stop asks Factorio to save and shut down. It does not wait for the process to exit.
-func (server *Server) Stop() error {
-	cmd, _ := server.runningCmd()
-	if cmd == nil {
-		return ErrNotRunning
-	}
-	if err := interruptProcess(cmd); err != nil {
-		if errors.Is(err, os.ErrProcessDone) {
-			return nil
-		}
-		log.Printf("Error sending interrupt to Factorio process: %s", err)
-		return err
-	}
-	log.Printf("Sent interrupt to Factorio process. Factorio shutting down...")
-	return nil
-}
-
-// Kill forces Factorio to exit without saving and waits briefly for it to go away.
-func (server *Server) Kill() error {
-	cmd, exited := server.runningCmd()
-	if cmd == nil {
-		return ErrNotRunning
-	}
-	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		log.Printf("Error sending SIGKILL to Factorio process: %s", err)
-		return err
-	}
-	log.Printf("Sent SIGKILL to Factorio process. Factorio forced to exit.")
-
-	select {
-	case <-exited:
-	case <-time.After(5 * time.Second):
-		return errors.New("factorio process did not exit after SIGKILL")
-	}
-	return nil
-}
-
-// StopAndWait stops Factorio (letting it save) and waits up to timeout for it to
-// exit, killing it if it doesn't. It is used when FSM itself shuts down.
-func (server *Server) StopAndWait(timeout time.Duration) error {
-	cmd, exited := server.runningCmd()
-	if cmd == nil {
-		return nil
-	}
-	log.Printf("Stopping Factorio server (waiting up to %s for it to save)", timeout)
-	if err := server.Stop(); err != nil && !errors.Is(err, ErrNotRunning) {
-		log.Printf("Could not stop Factorio gracefully: %s", err)
-	}
-	select {
-	case <-exited:
-		return nil
-	case <-time.After(timeout):
-		log.Printf("Factorio did not exit within %s, killing it", timeout)
-		return server.Kill()
-	}
-}
-
-func (server *Server) parseRunningCommand(std io.Reader) {
+func (server *Server) parseRunningCommand(std io.ReadCloser) (err error) {
 	stdScanner := bufio.NewScanner(std)
-	stdScanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for stdScanner.Scan() {
 		text := stdScanner.Text()
 
 		log.Printf("Factorio Server: %s", text)
-
-		logMu.Lock()
-		if err := writeLog(text); err != nil {
+		shutdownSave.observe(text)
+		if err := server.writeLog(text); err != nil {
 			log.Printf("Error: %s", err)
 		}
-		// send the reported line per websocket, in order
-		websocket.WebsocketHub.GetRoom("gamelog").Send(text)
-		logMu.Unlock()
+
+		// send the reported line per websocket
+		wsRoom := websocket.WebsocketHub.GetRoom("gamelog")
+		go wsRoom.Send(text)
 
 		line := strings.Fields(text)
 		// Ensure logline slice is in bounds
@@ -541,12 +502,15 @@ func (server *Server) parseRunningCommand(std io.Reader) {
 					log.Printf("Error checking Factorio Server Error: %s", err)
 				}
 			}
+			// If rcon port opens indicated in log connect to rcon
+			rconLog := "Starting RCON interface at IP"
 			// check if slice index is greater than 2 to prevent panic
 			if len(line) > 2 {
-				// If rcon port opens indicated in log connect to rcon
-				if strings.Contains(text, "Starting RCON interface at IP") {
+				// log line for opened rcon connection
+				if strings.Contains(text, rconLog) {
 					log.Printf("Rcon running on Factorio Server")
-					if err := connectRC(text); err != nil {
+					err = connectRC()
+					if err != nil {
 						log.Printf("Error: %s", err)
 					}
 				}
@@ -557,43 +521,28 @@ func (server *Server) parseRunningCommand(std io.Reader) {
 	}
 	if err := stdScanner.Err(); err != nil {
 		log.Printf("Error reading std buffer: %s", err)
-		// keep draining so the process never blocks on a full pipe
-		_, _ = io.Copy(io.Discard, std)
+		return err
 	}
+	return nil
 }
 
-func openConsoleLog(name string) {
-	logMu.Lock()
-	defer logMu.Unlock()
-	if consoleLog != nil {
-		consoleLog.Close()
-	}
-	file, err := os.OpenFile(name, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
+func (server *Server) writeLog(logline string) error {
+	config := bootstrap.GetConfig()
+	logfileName := config.ConsoleLogFile
+	file, err := os.OpenFile(logfileName, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
 	if err != nil {
-		log.Printf("Cannot open logfile %s for appending Factorio Server output: %s", name, err)
-		consoleLog = nil
-		return
+		log.Printf("Cannot open logfile %s for appending Factorio Server output: %s", logfileName, err)
+		return err
 	}
-	consoleLog = file
-}
+	defer file.Close()
 
-func closeConsoleLog() {
-	logMu.Lock()
-	defer logMu.Unlock()
-	if consoleLog != nil {
-		consoleLog.Close()
-		consoleLog = nil
-	}
-}
+	logline = logline + "\n"
 
-// writeLog appends a line to the console log file. Callers must hold logMu.
-func writeLog(logline string) error {
-	if consoleLog == nil {
-		return nil
+	if _, err = file.WriteString(logline); err != nil {
+		log.Printf("Error appending to %s: %s", logfileName, err)
+		return err
 	}
-	if _, err := consoleLog.WriteString(logline + "\n"); err != nil {
-		return fmt.Errorf("appending to %s: %w", consoleLog.Name(), err)
-	}
+
 	return nil
 }
 
@@ -610,27 +559,11 @@ func init() {
 
 // react to websocket control messages and run the command if it is requested
 func serverWebsocketControl(controls websocket.WsControls) {
-	if controls.Type != "command" {
-		return
+	if controls.Type == "command" {
+		server := GetFactorioServer()
+		if err := server.SendCommand(controls.Value); err != nil {
+			log.Printf("Error sending rcon command: %s", err)
+			consoleSend("Error: " + err.Error())
+		}
 	}
-	command := controls.Value
-	server := GetFactorioServer()
-	if !server.GetRunning() {
-		return
-	}
-	log.Printf("Received command: %v", command)
-
-	rconMu.Lock()
-	defer rconMu.Unlock()
-	if server.Rcon == nil {
-		log.Printf("Cannot send command, RCON is not connected yet")
-		return
-	}
-	reqId, err := server.Rcon.Write(command)
-	if err != nil {
-		log.Printf("Error sending rcon command: %s", err)
-		return
-	}
-
-	log.Printf("Command send to Factorio: %s, with rcon request id: %v", command, reqId)
 }
