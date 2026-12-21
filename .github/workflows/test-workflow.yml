@@ -109,7 +109,8 @@ jobs:
   docker-push:
     needs: [test-npm, test-go, test-docker-entrypoint, actionlint]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    # Forks have no Docker Hub credentials, so they skip this job.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && github.repository == 'OpenFactorioServerManager/factorio-server-manager'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

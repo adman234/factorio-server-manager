@@ -1,0 +1,21 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Upstream-synced fork: npm, Go and upstream's workflows are updated upstream and arrive with Sync fork. Renovate only keeps the fork's own image workflow current.",
+  "extends": [
+    "local>adman234/renovate-config",
+    "local>adman234/renovate-config:automerge"
+  ],
+  "enabledManagers": ["github-actions"],
+  "packageRules": [
+    {
+      "description": "Leave upstream's workflows alone: editing them would conflict at the next sync",
+      "matchManagers": ["github-actions"],
+      "enabled": false
+    },
+    {
+      "description": "The fork's own workflow",
+      "matchFileNames": [".github/workflows/ghcr-publish.yml"],
+      "enabled": true
+    }
+  ]
+}
