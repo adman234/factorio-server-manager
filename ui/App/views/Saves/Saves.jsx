@@ -4,11 +4,15 @@ import Panel from "../../components/Panel";
 import CreateSaveForm from "./components/CreateSaveForm";
 import UploadSaveForm from "./components/UploadSaveForm";
 import {FontAwesomeIcon} from "@fortawesome/react-fontawesome";
-import {faDownload, faTrashAlt} from "@fortawesome/free-solid-svg-icons";
+import CopySaveDialog from "./components/CopySaveDialog";
+import {useTranslation} from "react-i18next";
+import {faCopy, faDownload, faTrashAlt} from "@fortawesome/free-solid-svg-icons";
 
 const Saves = ({serverStatus}) => {
 
+    const {t} = useTranslation();
     const [saves, setSaves] = useState([]);
+    const [saveToCopy, setSaveToCopy] = useState(null);
 
     const updateList = () => {
         savesResource.list()
@@ -35,19 +39,12 @@ const Saves = ({serverStatus}) => {
         <>
             <div className="lg:flex mb-6">
                 <Panel
-                    title="Create Save"
+                    title={serverStatus.running ? t("saves.save_running_game") : t("saves.create_save")}
                     className="lg:w-1/2 lg:mr-3 mb-6 lg:mb-0"
-                    content={
-                        serverStatus.running
-                            ? <p className="text-red-light pt-4 pb-24">
-                                Create a new Save is only possible if the Factorio server is
-                                not running.
-                            </p>
-                            : <CreateSaveForm onSuccess={updateList}/>
-                    }
+                    content={<CreateSaveForm onSuccess={updateList} serverRunning={serverStatus.running}/>}
                 />
                 <Panel
-                    title="Upload Save"
+                    title={t("saves.upload_save")}
                     className="lg:w-1/2 lg:ml-3"
                     content={<UploadSaveForm onSuccess={updateList}/>}
                 />
@@ -55,16 +52,16 @@ const Saves = ({serverStatus}) => {
 
             <Panel
                 className="mb-4"
-                title="Saves"
+                title={t("saves.title")}
                 content={
                     <div className="overflow-x-auto w-full">
                         <table className="w-full">
                             <thead>
                             <tr className="text-left py-1">
-                                <th>Name</th>
-                                <th>Last Modified At</th>
-                                <th>Size</th>
-                                <th>Actions</th>
+                                <th>{t("name")}</th>
+                                <th>{t("saves.last_modified_newest_first")}</th>
+                                <th>{t("saves.size")}</th>
+                                <th>{t("actions")}</th>
                             </tr>
                             </thead>
                             <tbody>
@@ -72,13 +69,17 @@ const Saves = ({serverStatus}) => {
                                 <tr className="py-2 md:py-1" key={save.name}>
                                     <td className="pr-4">{save.name}</td>
                                     <td className="pr-4">{(new Date(save.last_mod)).toLocaleString()}</td>
-                                    <td className="pr-4">{parseFloat(save.size / 1024 / 1024).toFixed(3)} MB</td>
+                                    <td className="pr-4">{t("saves.size_mb", {size: parseFloat(save.size / 1024 / 1024).toFixed(3)})}</td>
                                     <td>
                                         <a href={`/api/saves/dl/${save.name}`} className="mr-2">
                                             <FontAwesomeIcon
                                                 className="text-gray-light cursor-pointer hover:text-orange"
                                                 icon={faDownload}/>
                                         </a>
+                                        <FontAwesomeIcon
+                                            title={t("saves.copy")}
+                                            className="text-gray-light cursor-pointer hover:text-orange mr-2"
+                                            onClick={() => setSaveToCopy(save)} icon={faCopy}/>
                                         <FontAwesomeIcon className="text-red cursor-pointer hover:text-red-light mr-2"
                                                          onClick={() => deleteSave(save)} icon={faTrashAlt}/>
                                     </td>
@@ -89,6 +90,7 @@ const Saves = ({serverStatus}) => {
                     </div>
                 }
             />
+            <CopySaveDialog save={saveToCopy} close={() => setSaveToCopy(null)} onSuccess={updateList}/>
         </>
     )
 }

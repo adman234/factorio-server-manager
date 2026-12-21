@@ -9,12 +9,13 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 	"log"
+	"math/big"
 	"os"
 )
 
 type User struct {
 	gorm.Model
-	Username string `json:"username" gorm:"uniqueIndex,not null"`
+	Username string `json:"username" gorm:"uniqueIndex;not null"`
 	Password string `json:"password" gorm:"not null"`
 	Role     string `json:"role" gorm:"not null"`
 	Email    string `json:"email"`
@@ -118,23 +119,19 @@ func MigrateLevelDBToSqlite(oldDBFile, newDBFile string) {
 	}
 }
 
-const randLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+var randLetters = []rune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
-// GenerateRandomPassword returns a 24 letter password from a cryptographically
-// secure source (about 137 bits of entropy).
+// GenerateRandomPassword returns a password for the default admin and RCON,
+// drawn from crypto/rand.
 func GenerateRandomPassword() string {
-	pass := make([]byte, 24)
-	buf := make([]byte, 1)
-	for i := 0; i < len(pass); {
-		if _, err := rand.Read(buf); err != nil {
-			panic(err) // crypto/rand.Read never fails on supported platforms
+	pass := make([]rune, 24)
+	max := big.NewInt(int64(len(randLetters)))
+	for i := range pass {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			panic(err) // crypto/rand does not fail on supported platforms
 		}
-		// rejection sampling: 208 = 4*52, keeps the distribution uniform
-		if buf[0] >= 208 {
-			continue
-		}
-		pass[i] = randLetters[int(buf[0])%len(randLetters)]
-		i++
+		pass[i] = randLetters[n.Int64()]
 	}
 	return string(pass)
 }

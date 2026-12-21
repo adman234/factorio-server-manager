@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"reflect"
+	"sync"
 
 	"github.com/OpenFactorioServerManager/factorio-server-manager/bootstrap"
 )
@@ -63,8 +64,9 @@ type wsHub struct {
 	// Messages that should be sent to ALL clients
 	broadcast chan wsMessage
 
-	// a list of all rooms
-	rooms map[string]*wsRoom
+	// a list of all rooms, guarded by roomsMu (rooms are looked up from many goroutines)
+	rooms   map[string]*wsRoom
+	roomsMu sync.Mutex
 
 	// register a client to this hub
 	register chan *wsClient
@@ -105,11 +107,16 @@ func init() {
 // remove a client from this hub and all of its rooms
 func (hub *wsHub) removeClient(client *wsClient) {
 	delete(hub.clients, client)
-	// Leave every room before closing the send channel, otherwise a room could
-	// still try to deliver a message to the closed channel and panic.
+	hub.roomsMu.Lock()
+	rooms := make([]*wsRoom, 0, len(hub.rooms))
 	for _, room := range hub.rooms {
+		rooms = append(rooms, room)
+	}
+	hub.roomsMu.Unlock()
+	for _, room := range rooms {
 		room.unregister <- client
 	}
+	// only after every room forgot the client nobody can send to it any more
 	close(client.send)
 }
 
@@ -150,6 +157,8 @@ func (hub *wsHub) Broadcast(message interface{}) {
 // get a websocket room or create it, if it doesn't exist yet.
 // Also starts the rooms subroutine `wsRoom.run()`
 func (hub *wsHub) GetRoom(name string) *wsRoom {
+	hub.roomsMu.Lock()
+	defer hub.roomsMu.Unlock()
 	if room, ok := hub.rooms[name]; ok {
 		return room
 	} else {
@@ -202,9 +211,8 @@ func (room *wsRoom) run() {
 				select {
 				case client.send <- message:
 				default:
-					// The client is too slow. Drop it from this room directly:
-					// sending to room.unregister from inside this loop would
-					// deadlock, since this goroutine is the only reader.
+					// slow client: drop it from the room. (Sending on room.unregister
+					// from inside the room loop would block this loop forever.)
 					delete(room.clients, client)
 				}
 			}

@@ -3,7 +3,7 @@ package factorio
 import (
 	"log"
 
-	"gopkg.in/ini.v1"
+	"github.com/go-ini/ini"
 )
 
 // Loads config.ini file from the factorio bootstrap directory
